@@ -1058,7 +1058,6 @@ fn by_name_version(
 
 pub(crate) fn build_only_features(
     manifest_path: &Path,
-    target: &str,
     offline: bool,
     no_default_features: bool,
     features: &[String],
@@ -1077,7 +1076,7 @@ pub(crate) fn build_only_features(
         "--format".into(),
         "{p}|{f}".into(),
         "--target".into(),
-        if target.is_empty() { "all".into() } else { target.to_string() },
+        "all".into(),
     ];
     if offline {
         args.push("--offline".into());
@@ -1295,7 +1294,6 @@ pub fn generate_for_target_with(
 
     let build_only = build_only_features(
         &manifest_path,
-        target,
         offline_mode,
         selection.no_default_features,
         &wanted,

@@ -1046,6 +1046,109 @@ fn opt_in_feature_selectors(manifest_path: &Path) -> Result<Vec<String>> {
     Ok(selectors)
 }
 
+fn by_name_version(
+    meta: &cargo_metadata::Metadata,
+    id: &cargo_metadata::PackageId,
+) -> Option<(String, String)> {
+    meta.packages
+        .iter()
+        .find(|p| &p.id == id)
+        .map(|p| (p.name.to_string(), p.version.to_string()))
+}
+
+pub(crate) fn build_only_features(
+    manifest_path: &Path,
+    target: &str,
+    offline: bool,
+    no_default_features: bool,
+    features: &[String],
+) -> Option<IndexMap<(String, String), std::collections::BTreeSet<String>>> {
+    let mut args: Vec<String> = vec![
+        "tree".into(),
+        "--manifest-path".into(),
+        manifest_path.display().to_string(),
+        "--workspace".into(),
+        "-e".into(),
+        "no-dev".into(),
+        "--prefix".into(),
+        "none".into(),
+        "--charset".into(),
+        "ascii".into(),
+        "--format".into(),
+        "{p}|{f}".into(),
+        "--target".into(),
+        if target.is_empty() { "all".into() } else { target.to_string() },
+    ];
+    if offline {
+        args.push("--offline".into());
+    }
+    if no_default_features {
+        args.push("--no-default-features".into());
+    }
+    if !features.is_empty() {
+        args.push("--features".into());
+        args.push(features.join(","));
+    }
+    let out = match crate::bounded::Bounded::new(std::time::Duration::from_secs(600)).run(|| {
+        let mut c = std::process::Command::new("cargo");
+        c.args(&args);
+        c
+    }) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("gen: cargo tree -e no-dev failed ({e}); features fall back to cargo metadata's resolve, which includes dev-dependency features");
+            return None;
+        }
+    };
+    Some(parse_tree_features(&String::from_utf8_lossy(&out.stdout)))
+}
+
+pub(crate) fn parse_tree_features(
+    text: &str,
+) -> IndexMap<(String, String), std::collections::BTreeSet<String>> {
+    let mut map: IndexMap<(String, String), std::collections::BTreeSet<String>> = IndexMap::new();
+    for line in text.lines() {
+        let Some((pkg, feats)) = line.split_once('|') else {
+            continue;
+        };
+        let mut words = pkg.split_whitespace();
+        let (Some(name), Some(version)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let Some(version) = version.strip_prefix('v') else {
+            continue;
+        };
+        let feats = feats.trim().trim_end_matches("(*)").trim();
+        let entry = map
+            .entry((name.to_string(), version.to_string()))
+            .or_default();
+        entry.extend(
+            feats
+                .split(',')
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(String::from),
+        );
+    }
+    map
+}
+
+#[cfg(test)]
+mod build_only_features_tests {
+    use super::parse_tree_features;
+
+    #[test]
+    fn a_package_seen_in_two_contexts_builds_with_the_union_of_both() {
+        let map = parse_tree_features(
+            "app v0.1.0 (/w/app)|\nserde v1.0.0|derive,std\nserde v1.0.0|std (*)\nsyn v2.0.0 (proc-macro)|full\nhelper v0.2.0|\n",
+        );
+        let serde = &map[&("serde".to_string(), "1.0.0".to_string())];
+        assert_eq!(serde.iter().cloned().collect::<Vec<_>>(), vec!["derive", "std"]);
+        assert!(map[&("helper".to_string(), "0.2.0".to_string())].is_empty());
+        assert!(map[&("syn".to_string(), "2.0.0".to_string())].contains("full"));
+    }
+}
+
 /// Generate the BuildSpec for an explicit target triple. Used by
 /// cross-build CI to produce a per-target spec.
 pub fn generate_for_target(root: &Path, target: &str) -> Result<BuildSpec> {
@@ -1132,7 +1235,7 @@ pub fn generate_for_target_with(
     wanted.sort();
     wanted.dedup();
     if !wanted.is_empty() {
-        cmd.features(cargo_metadata::CargoOpt::SomeFeatures(wanted));
+        cmd.features(cargo_metadata::CargoOpt::SomeFeatures(wanted.clone()));
     }
     let meta = cmd.exec().map_err(|e| CargoError::Io {
         path: manifest_path.clone(),
@@ -1190,7 +1293,13 @@ pub fn generate_for_target_with(
     let workspace_member_names: std::collections::HashSet<String> =
         workspace_members.iter().map(|m| m.name.clone()).collect();
 
-    // Pre-index resolved features by package id.
+    let build_only = build_only_features(
+        &manifest_path,
+        target,
+        offline_mode,
+        selection.no_default_features,
+        &wanted,
+    );
     let resolved_features: IndexMap<String, Vec<String>> = meta
         .resolve
         .as_ref()
@@ -1198,10 +1307,15 @@ pub fn generate_for_target_with(
             r.nodes
                 .iter()
                 .map(|n| {
-                    (
-                        n.id.repr.clone(),
-                        n.features.iter().map(String::from).collect(),
-                    )
+                    let all: Vec<String> = n.features.iter().map(String::from).collect();
+                    let feats = match (&build_only, by_name_version(&meta, &n.id)) {
+                        (Some(map), Some(key)) => match map.get(&key) {
+                            Some(active) => all.into_iter().filter(|f| active.contains(f)).collect(),
+                            None => all,
+                        },
+                        _ => all,
+                    };
+                    (n.id.repr.clone(), feats)
                 })
                 .collect()
         })
@@ -1270,6 +1384,11 @@ pub fn generate_for_target_with(
     let mut crates: BTreeMap<String, CrateSpec> = BTreeMap::new();
     for pkg in &meta.packages {
         let is_member = workspace_member_names.contains(pkg.name.as_str());
+        if let Some(map) = &build_only {
+            if !is_member && !map.contains_key(&(pkg.name.to_string(), pkg.version.to_string())) {
+                continue;
+            }
+        }
 
         // Edition: cargo-metadata provides it directly.
         let edition = format!("{}", pkg.edition);
